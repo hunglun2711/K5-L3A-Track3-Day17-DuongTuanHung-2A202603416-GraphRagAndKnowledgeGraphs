@@ -20,6 +20,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, Iterator
@@ -28,6 +29,8 @@ from . import config
 
 _CACHE_FILE = config.CACHE_DIR / "llm_cache.jsonl"
 _lock = threading.Lock()
+_rate_locks = {"strong": threading.Lock(), "fast": threading.Lock()}
+_last_call = {"strong": 0.0, "fast": 0.0}
 _cache: dict[str, dict] | None = None
 
 
@@ -117,7 +120,7 @@ def _load_cache() -> dict[str, dict]:
     if _cache is None:
         _cache = {}
         if _CACHE_FILE.exists():
-            for line in _CACHE_FILE.read_text().splitlines():
+            for line in _CACHE_FILE.read_text(encoding="utf-8").splitlines():
                 try:
                     row = json.loads(line)
                     _cache[row["key"]] = row
@@ -212,6 +215,40 @@ def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[s
     return text, approx_tokens(full), approx_tokens(text)
 
 
+def _gemini(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
+    base = os.getenv(
+        "GEMINI_BASE_URL",
+        "https://generativelanguage.googleapis.com/v1beta/models",
+    ).rstrip("/")
+    body = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"maxOutputTokens": max(max_tokens, THINKING_FLOOR)},
+    }
+    req = urllib.request.Request(
+        f"{base}/{model}:generateContent",
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
+        headers={
+            "x-goog-api-key": os.environ["GEMINI_API_KEY"],
+            "content-type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", "replace")[:800]
+        raise RuntimeError(f"HTTP {exc.code}: {err_body}") from exc
+    cands = data.get("candidates") or []
+    parts = (cands[0].get("content") or {}).get("parts", []) if cands else []
+    text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    meta = data.get("usageMetadata") or {}
+    tin = int(meta.get("promptTokenCount", 0))
+    tout = int(meta.get("candidatesTokenCount", 0)) + int(meta.get("thoughtsTokenCount", 0))
+    return text, tin, tout
+
+
 # Tests replace this with a function (system, prompt) -> str.
 STUB: Callable[[str, str], str] = lambda system, prompt: "STUB"
 
@@ -222,7 +259,7 @@ def _stub(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, i
 
 
 _PROVIDERS = {"anthropic": _anthropic, "bedrock": _bedrock, "openai": _openai,
-              "claude-cli": _claude_cli, "codex-cli": _codex_cli, "stub": _stub}
+              "gemini": _gemini, "claude-cli": _claude_cli, "codex-cli": _codex_cli, "stub": _stub}
 
 
 # ---------------------------------------------------------------------------- API
@@ -247,16 +284,27 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         return row["text"]
 
     fn = _PROVIDERS[provider]
+    min_gap = float(os.getenv(f"LLM_MIN_INTERVAL_{tier.upper()}", os.getenv("LLM_MIN_INTERVAL", "0")))
+    if min_gap > 0 and provider != "stub":
+        with _rate_locks[tier]:
+            gap = _last_call[tier] + min_gap - time.monotonic()
+            if gap > 0:
+                time.sleep(gap)
+            _last_call[tier] = time.monotonic()
     t0 = time.time()
-    for attempt in range(4):
+    for attempt in range(6):
         try:
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            if attempt == 5 or provider == "stub":
                 raise
-            wait = 2 ** attempt * 3
-            print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
+            msg = str(exc)
+            m = re.search(r"retry in ([0-9.]+)s", msg, re.I)
+            wait = min(65.0, float(m.group(1)) + 2.0) if m else min(45, 2 ** attempt * 3)
+            if "429" in msg and not m:
+                wait = max(wait, 20)
+            print(f"  [llm] {type(exc).__name__}: {msg[:120]} -> retry in {wait:.1f}s")
             time.sleep(wait)
     sec = time.time() - t0
     u.seconds += sec
@@ -269,7 +317,7 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
         with _lock:
             cache[key] = row
-            with _CACHE_FILE.open("a") as f:
+            with _CACHE_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return text
 
